@@ -193,11 +193,17 @@ def extract_pmms_acts(url: str) -> dict:
                         "edition": filename,
                         "in_pmms_section": in_pmms_section,
                         "lines": [line],
+                        "tables": [],
                     }
                     inside_annex = False
                 elif current_act is not None:
                     current_act["end_page"] = page_num
                     current_act["lines"].append(line)
+
+            if current_act is not None and in_pmms_section and "Grad. Matrícula Nome" in raw_text:
+                for tbl in page.extract_tables() or []:
+                    if tbl:
+                        current_act["tables"].append(tbl)
 
         if current_act is not None:
             acts.append(current_act)
@@ -326,14 +332,30 @@ def summarize_act_deterministically(act: dict) -> dict:
             # Take ementa or Art. 1º + key points
             ementa_match = re.match(r"^(Dispõe sobre .+?)\s+(?:O|A)\s+(?:CHEFE|COMANDANTE)", full_prose)
             summary = ementa_match.group(1).strip() if ementa_match else operative.split("Art. 2º")[0].strip()
-            for art in re.findall(r"(Art\.\s*[1-4]º\s+[^A]+?)(?=\s+Art\.\s*\d+º|$)", operative):
-                if len(art) <= 260:
-                    highlights.append(art.strip())
+            roman_items = re.findall(r"([IVXLCDM]+\s*[-–]\s*[^;]+)", operative.split("Art. 2º")[0])
+            if roman_items and len(roman_items) <= 12:
+                for r_item in roman_items:
+                    highlights.append(re.sub(r"\s*;\s*e?$", "", r_item).strip())
+            else:
+                for art in re.findall(r"(Art\.\s*[1-4]º\s+[^A]+?)(?=\s+Art\.\s*\d+º|$)", operative):
+                    if len(art) <= 260:
+                        highlights.append(art.strip())
         elif "Grad. Matrícula Nome Função" in operative:
             summary = "Dispensa policial militar de função de confiança de sua respectiva OPM."
-            m_disp = re.search(r"NUP\s+(.+)$", operative)
-            if m_disp:
-                highlights.append(m_disp.group(1).strip())
+            parsed_rows = False
+            for tbl in act.get("tables", []):
+                for row in tbl:
+                    cells = [re.sub(r"\s+", " ", (c or "")).strip() for c in row]
+                    if len(cells) >= 4 and re.match(r"^\d{5,}$", cells[1].replace(".", "").replace("-", "")):
+                        grad, mat, nome, funcao = cells[0], cells[1], cells[2], cells[3]
+                        extra = [c for c in cells[4:] if c]
+                        extra_str = f" ({', '.join(extra)})" if extra else ""
+                        highlights.append(f"{grad} {nome}, Mat. {mat} — Função: {funcao}{extra_str}")
+                        parsed_rows = True
+            if not parsed_rows:
+                m_disp = re.search(r"NUP\s+(.+)$", operative)
+                if m_disp:
+                    highlights.append(m_disp.group(1).strip())
         else:
             # Clean single-act sentence
             summary = re.sub(r"\s*com fulcro no.*?(?=\(Solução|$)", "", operative, flags=re.IGNORECASE).strip()
@@ -379,7 +401,8 @@ def summarize_with_gemini(acts: list[dict], api_key: str) -> dict | None:
         "  ]\n"
         "}\n"
         "Regras: NÃO copie listas extensas de dezenas de nomes; resuma quantitativos e prazos. "
-        "Para atos individuais (designação, transferência, licença, reinclusão, reforma, reserva), cite posto/graduação, nome e matrícula.\n\n"
+        "Para atos individuais (designação, transferência, licença, reinclusão, reforma, reserva) ou comissões pequenas, "
+        "cite **POSTO/GRADUAÇÃO E NOME COMPLETO** em negrito com `**...**` e matrícula.\n\n"
         f"{acts_text[:110000]}"
     )
     payload = json.dumps(
@@ -469,6 +492,52 @@ def render_email_text(date_br: str, editions: list[dict], structured: dict) -> s
     return "\n".join(lines).strip()
 
 
+_NON_NAME_WORDS = (
+    r"(?:DESIGNAR|DISPENSAR|TRANSFERIR|CONCEDER|REFORMAR|ANULAR|RETIRAR|REINCLUIR|AVERBAR|"
+    r"INCLUIR|EXCLUIR|SUSPENDER|HOMOLOGAR|TORNAR|DELEGAR|PORTARIA|EDITAL|DECRETO|APOSTILA|"
+    r"POL[ÍI]CIA|MILITAR|ESTADO|MATO|GROSSO|COMANDO|DIRETORIA|CORREGEDORIA|SEÇÃO|CURSO|"
+    r"QUADRO|BOLETIM|DI[ÁA]RIO|OFICIAL|PROCESSO|SOLUÇÃO|LICENÇA|FUNÇÃO|COMANDANTE|CHEFE|"
+    r"SUBCOMANDANTE|DESIG)"
+)
+_NAME_BODY = rf"(?!{_NON_NAME_WORDS}\b)[A-ZÀ-Ú]{{2,}}(?:\s+(?!{_NON_NAME_WORDS}\b)(?:[A-ZÀ-Ú]{{2,}}|E|[A-ZÀ-Ú]\.)){{1,8}}"
+_RANK_EXPR = (
+    r"\b(?i:(?:CEL|CORONEL|TC|TEN\.?[\s-]*CEL\.?|TENENTE[\s-]*CORONEL|MAJ|MAJOR|CAP|CAPIT[ÃA]O|"
+    r"(?:1[º°]|2[º°]|PRIMEIRO|SEGUNDO)[\s-]*TEN(?:ENTE)?|ASP(?:IRANTE)?|SUBTEN(?:ENTE)?|ST|"
+    r"(?:1[º°]|2[º°]|3[º°]|PRIMEIRO|SEGUNDO|TERCEIRO)[\s-]*(?:SGT|SARGENTO)|"
+    r"AL\.?\s*SGT|CB|CABO|SD|SOLDADO|AL\.?\s*SD|AL\.?\s*OF)"
+    r"(?:[\s/–-]+(?:PM|BM|QOPM|QAOPM|QPPM|QOPBM|QPE-\d+(?:/\w+)?|QOE-\d+(?:/\w+)?|QPMM|QOSPM|QOS|FEM))*"
+    r"(?:\s+Desig\.?)?)"
+)
+_ROLE_PREFIX = r"\b(?i:(?:candidat[oa]|servidor[a]?|interessad[oa]|requerente|dependente:?|pensionista|utilizar[^,]{0,40},))\s+"
+
+_PERSON_BOLD_RE = re.compile(
+    rf"(?P<rank_name>{_RANK_EXPR}\s+{_NAME_BODY})"
+    rf"|(?P<role_prefix>{_ROLE_PREFIX})(?P<role_name>{_NAME_BODY})"
+    rf"|(?P<mat_name>{_NAME_BODY})(?=\s*[,-]?\s*(?:[Mm]at(?:\.|rícula)\b))"
+)
+
+
+def bold_person_names_html(escaped_text: str) -> str:
+    """Highlight rank/grade and person names in bold inside HTML-escaped summary text."""
+    tag = '<strong style="color:#0b2545;font-weight:700;">'
+    parts = re.split(r"(\*\*[^*]+\*\*)", escaped_text)
+
+    def _repl(m: re.Match[str]) -> str:
+        if m.group("rank_name"):
+            return f"{tag}{m.group('rank_name')}</strong>"
+        if m.group("role_name"):
+            return f"{m.group('role_prefix')}{tag}{m.group('role_name')}</strong>"
+        return f"{tag}{m.group('mat_name')}</strong>"
+
+    result = []
+    for part in parts:
+        if part.startswith("**") and part.endswith("**") and len(part) > 4:
+            result.append(f"{tag}{part[2:-2]}</strong>")
+        else:
+            result.append(_PERSON_BOLD_RE.sub(_repl, part))
+    return "".join(result)
+
+
 def render_email_html(date_br: str, editions: list[dict], structured: dict) -> str:
     """Render a clean, scannable HTML email with inline CSS."""
     ed_links = "".join(
@@ -485,7 +554,7 @@ def render_email_html(date_br: str, editions: list[dict], structured: dict) -> s
             highlights_html = ""
             if item.get("highlights"):
                 lis = "".join(
-                    f'<li style="margin:4px 0;color:#334e68;">{html.escape(hl)}</li>'
+                    f'<li style="margin:4px 0;color:#334e68;">{bold_person_names_html(html.escape(hl))}</li>'
                     for hl in item["highlights"]
                 )
                 highlights_html = (
@@ -503,7 +572,7 @@ def render_email_html(date_br: str, editions: list[dict], structured: dict) -> s
                 f'{html.escape(item["pages"])}</span>'
                 f'</div>'
                 f'<div style="font-size:14px;color:#243b53;line-height:1.5;">'
-                f'{html.escape(item["summary"])}</div>'
+                f'{bold_person_names_html(html.escape(item["summary"]))}</div>'
                 f'{highlights_html}'
                 f'</div>'
             )

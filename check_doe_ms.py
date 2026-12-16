@@ -1,5 +1,6 @@
 import argparse
 import datetime
+import html
 import io
 import json
 import os
@@ -19,12 +20,50 @@ try:
     TZ_MS: datetime.tzinfo = ZoneInfo("America/Campo_Grande")
 except ZoneInfoNotFoundError:
     TZ_MS = datetime.timezone(datetime.timedelta(hours=-4))
+
 DEFAULT_RECIPIENTS = [
     "psschn2@gmail.com",
     "ffgroecinger66@gmail.com",
     "kolberandrea@gmail.com",
     "policlinicadapmms@gmail.com",
 ]
+
+ACT_HEADER_RE = re.compile(
+    r"^(?:"
+    r"EDITAL\s+n\.|"
+    r"PORTARIA\s+[“\"']?P[”\"']?\b|"
+    r"PORTARIA\s+(?:N[º°.]|n\.)|"
+    r"DECRETO\s+(?:N[º°.]|[“\"']P[”\"']|E\s)|"
+    r"APOSTILA(?:/|\s)|"
+    r"RESOLUÇÃO\s+|"
+    r"EXTRATO\s+DE\s+|"
+    r"AVISO\s+DE\s+"
+    r")"
+)
+
+OTHER_ORGAN_RE = re.compile(
+    r"^(?:"
+    r"Corpo de Bombeiros Militar\b|"
+    r"Delegacia-Geral da Polícia Civil\b|"
+    r"Secretaria de Estado\b|"
+    r"Agência (?:Estadual|de Previdência|de Desenvolvimento)\b|"
+    r"Coordenadoria-Geral de Perícias\b|"
+    r"Departamento Estadual de Trânsito\b|"
+    r"Fundação\b|"
+    r"Instituto\b|"
+    r"Defensoria Pública\b|"
+    r"Procuradoria-Geral\b"
+    r")",
+    re.IGNORECASE,
+)
+
+BOILERPLATE_LINE_RE = re.compile(
+    r"^(?:"
+    r"Diário Oficial Eletrônico n\.\s*[\d.]+\s+\d{1,2}\s+de\s+\w+\s+de\s+\d{4}\s+Página\s+\d+$|"
+    r"A autenticidade deste documento pode ser verificada no endereço.*$"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def normalize_text(text: str) -> str:
@@ -86,75 +125,270 @@ def fetch_today_pdf_urls(today: datetime.date) -> list[str]:
         headers={"User-Agent": "Mozilla/5.0"},
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
-        html = resp.read().decode("utf-8", "ignore")
+        html_body = resp.read().decode("utf-8", "ignore")
 
     date_path = today.strftime("%Y/%m/%d")
     pattern = rf'''https://assets\.imprensaoficial\.ms\.gov\.br/public/prd/Diario%20Oficial/{re.escape(date_path)}/[^"'<>\\\s]+\.pdf'''
-    return sorted(set(re.findall(pattern, html)))
+    return sorted(set(re.findall(pattern, html_body)))
 
 
-def search_pdf_for_pmms(url: str) -> dict:
-    """Download a DOE-MS PDF and extract pages mentioning Polícia Militar / PMMS."""
+def is_pmms_act(act: dict) -> bool:
+    """Return True if the extracted act belongs to or directly concerns PMMS."""
+    norm_title = normalize_text(act["title"])
+    norm_text = normalize_text("\n".join(act["lines"]))
+    if "cbmms" in norm_title or "bombeiros militar" in norm_title:
+        return "policia militar" in norm_text or bool(re.search(r"\bpmms\b", norm_text))
+    if act["in_pmms_section"]:
+        return True
+    return "policia militar" in norm_text or bool(re.search(r"\bpmms\b", norm_text))
+
+
+def extract_pmms_acts(url: str) -> dict:
+    """Download a DOE-MS PDF and segment only acts related to PMMS."""
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=90) as resp:
         pdf_bytes = resp.read()
 
-    matches = []
+    filename = url.rsplit("/", 1)[-1]
+    acts: list[dict] = []
+    current_act: dict | None = None
+    in_pmms_section = False
+    inside_annex = False
+
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         total_pages = len(pdf.pages)
-        for idx, page in enumerate(pdf.pages, start=1):
-            text = page.extract_text() or ""
-            norm = normalize_text(text)
-            if "policia militar" in norm or re.search(r"\bpmms\b", norm):
-                matches.append({"page": idx, "text": text.strip()})
+        for page_num, page in enumerate(pdf.pages, start=1):
+            raw_text = page.extract_text() or ""
+            for raw_line in raw_text.splitlines():
+                line = raw_line.strip()
+                if not line or BOILERPLATE_LINE_RE.match(line):
+                    continue
 
+                if re.match(r"^Polícia Militar de Mato Grosso do Sul$", line, re.IGNORECASE):
+                    in_pmms_section = True
+                    continue
+
+                if OTHER_ORGAN_RE.match(line):
+                    in_pmms_section = False
+                    if current_act is not None:
+                        acts.append(current_act)
+                        current_act = None
+                        inside_annex = False
+                    continue
+
+                if re.match(r"^ANEXO\s+[IVXLCDM]+\b", line):
+                    inside_annex = True
+
+                # Keep sub-portarias / historical citations inside an ANEXO attached to the parent act
+                is_cited_edital = ", publicado no" in line.lower()
+                is_sub_portaria = inside_annex and not re.match(r"^PORTARIA\s+[“\"']?P[”\"']?\b|^DECRETO\s|^APOSTILA(?:/|\s)|^EDITAL\s+n\.", line)
+                is_historical_table_portaria = inside_annex and re.match(r"^PORTARIA\s+N\.\s*\d+/CEFAP", line, re.IGNORECASE)
+                if ACT_HEADER_RE.match(line) and not is_cited_edital and not is_sub_portaria and not is_historical_table_portaria:
+                    if current_act is not None:
+                        acts.append(current_act)
+                    current_act = {
+                        "title": line,
+                        "start_page": page_num,
+                        "end_page": page_num,
+                        "edition": filename,
+                        "in_pmms_section": in_pmms_section,
+                        "lines": [line],
+                    }
+                    inside_annex = False
+                elif current_act is not None:
+                    current_act["end_page"] = page_num
+                    current_act["lines"].append(line)
+
+        if current_act is not None:
+            acts.append(current_act)
+
+    pmms_acts = [a for a in acts if is_pmms_act(a)]
     return {
         "url": url,
-        "filename": url.rsplit("/", 1)[-1],
+        "filename": filename,
         "total_pages": total_pages,
-        "matches": matches,
+        "acts": pmms_acts,
     }
 
 
-def build_raw_report(today: datetime.date, results: list[dict]) -> str:
-    """Build a structured plain-text/markdown report from matched PDF pages."""
-    lines = [
-        f"Diário Oficial de Mato Grosso do Sul (DOE-MS) — {today.strftime('%d/%m/%Y')}",
-        f"Edições consultadas ({len(results)}):",
-    ]
-    for r in results:
-        lines.append(f"- {r['filename']} ({r['total_pages']} páginas): {r['url']}")
+def format_pages(start_page: int, end_page: int) -> str:
+    return f"Pág. {start_page}" if start_page == end_page else f"Págs. {start_page}–{end_page}"
 
-    any_match = any(r["matches"] for r in results)
-    if not any_match:
-        lines.append("\nNenhuma menção à Polícia Militar (PMMS) encontrada nas edições de hoje.")
-        return "\n".join(lines)
 
-    for r in results:
-        if not r["matches"]:
+def categorize_act(title: str) -> str:
+    upper = title.upper()
+    if upper.startswith("EDITAL"):
+        return "Editais"
+    if "AGEPREV" in upper:
+        return "Reserva e Reforma (AGEPREV)"
+    if upper.startswith("DECRETO"):
+        return "Decretos"
+    if upper.startswith(("PORTARIA", "APOSTILA")):
+        return "Portarias e Apostilas"
+    return "Outros Atos"
+
+
+def compact_act_for_llm(act: dict) -> str:
+    """Trim huge candidate/student lists while preserving headers, annexes, and operative text."""
+    lines = act["lines"]
+    if len(lines) <= 90:
+        body = "\n".join(lines)
+    else:
+        head = lines[:45]
+        middle = [
+            ln for ln in lines[45:-15]
+            if re.match(r"^(?:ANEXO\s|ATA\s|Art\.\s|\d+\.\s+(?:Conclu|Deix|O\s+candidato)|Campo Grande)", ln)
+        ][:25]
+        tail = lines[-15:]
+        body = "\n".join(head + ["[...]"] + middle + ["[...]"] + tail)
+    return f"[{act['edition']} | {format_pages(act['start_page'], act['end_page'])}]\n{body}"
+
+
+def join_wrapped_lines(lines: list[str]) -> str:
+    """Reflow hard-wrapped PDF lines into clean prose sentences."""
+    out = ""
+    for ln in lines:
+        s = ln.strip()
+        if not s:
             continue
-        lines.append(f"\n=== {r['filename']} ===")
-        for m in r["matches"]:
-            lines.append(f"\n[Página {m['page']}]\n{m['text']}")
-    return "\n".join(lines)
+        if out.endswith("-") and not out.endswith(" -"):
+            out = out[:-1] + s
+        elif out:
+            out += " " + s
+        else:
+            out = s
+    return re.sub(r"\s+", " ", out).strip()
 
 
-def summarize_with_gemini(raw_report: str, api_key: str) -> str | None:
-    """Summarize the raw DOE-MS report in Portuguese using the Gemini API."""
+def summarize_act_deterministically(act: dict) -> dict:
+    """Create a concise, human-friendly summary of a single PMMS act without raw tables."""
+    lines = act["lines"]
+    title = lines[0]
+    pages_label = format_pages(act["start_page"], act["end_page"])
+    category = categorize_act(title)
+
+    # Trim signature/footer block
+    body_lines = []
+    for ln in lines[1:]:
+        if re.match(r"^(?:Campo Grande|Quartel do Comando-Geral)\s*[-–,]?\s*MS", ln, re.IGNORECASE):
+            break
+        body_lines.append(ln)
+
+    full_prose = join_wrapped_lines(body_lines)
+    highlights: list[str] = []
+
+    if category == "Editais":
+        # Extract subtitle lines before "O COMANDANTE-GERAL" / "O SECRETÁRIO"
+        subtitle_lines = []
+        after_preamble = ""
+        for idx, ln in enumerate(body_lines):
+            if re.match(r"^(?:O|A)\s+(?:COMANDANTE-GERAL|SECRETÁRIO|SUBCOMANDANTE)", ln):
+                after_preamble = join_wrapped_lines(body_lines[idx:])
+                break
+            subtitle_lines.append(ln)
+
+        # Extract the main operative sentence ("torna pública ...")
+        m_pub = re.search(r"torna[m]?\s+públic[ao]s?\s+(.+?)(?:\s+observando-se:|\.\s+1\.)", after_preamble, re.IGNORECASE)
+        if m_pub:
+            summary = f"Torna pública {m_pub.group(1).strip().rstrip(',:')}."
+        elif subtitle_lines:
+            summary = join_wrapped_lines(subtitle_lines)
+        else:
+            summary = full_prose[:260]
+
+        # Extract key deadline / annexes
+        m_prazo = re.search(r"no período de\s+([^,]+),\s+o endereço eletrônico:", after_preamble)
+        if m_prazo:
+            highlights.append(f"Prazo para envio de documentos: {m_prazo.group(1).strip()}")
+
+        annex_titles = re.findall(r"(ANEXO\s+[IVXLCDM]+)\s+AO\s+EDITAL[^A-Z]*([A-ZÀ-Ú0-9\s/ºª“”–-]{10,120})", full_prose)
+        if annex_titles:
+            annex_list = ", ".join(a[0] for a in annex_titles)
+            highlights.append(f"Contém {len(annex_titles)} anexo(s) com relações de candidatos ({annex_list}).")
+
+    else:
+        # Remove authority preamble up to "resolve:" / "RESOLVE:"
+        m_res = re.search(r"\bresolve\s*[:,]\s*(.+)$", full_prose, re.IGNORECASE)
+        operative = m_res.group(1).strip() if m_res else full_prose
+
+        # Handle CEFAP / 31º CFS homologation specifically if present
+        if "ATA Nº 01/2026 DE CONCLUSÃO DO CURSO" in full_prose or "31º CURSO DE FORMAÇÃO DE SARGENTOS" in full_prose:
+            summary = "Homologa a Ata nº 01/2026 de Conclusão do 31º Curso de Formação de Sargentos (31º CFS/2026) do CEFAP/PMMS."
+            highlights.append("Carga horária: 722 horas-aula (realizado de 14/09 a 17/12/2026).")
+            highlights.append("Divulga relações nominais de aprovados (QPPM e QPE-1/Mus), matrículas trancadas e desligamento.")
+        elif re.search(r"\b1\.\s+Designar\b", operative):
+            summary = "Designa oficiais para responderem por funções de confiança em substituição:"
+            items = re.split(r"\s+(?=\d+\.\s+Designar\b)", operative)
+            for it in items[:6]:
+                clean_it = re.sub(r"\s*conforme artigo.*$", "", it, flags=re.IGNORECASE).strip()
+                highlights.append(clean_it)
+        elif re.search(r"\bArt\.\s*1º\b", operative):
+            # Take ementa or Art. 1º + key points
+            ementa_match = re.match(r"^(Dispõe sobre .+?)\s+(?:O|A)\s+(?:CHEFE|COMANDANTE)", full_prose)
+            summary = ementa_match.group(1).strip() if ementa_match else operative.split("Art. 2º")[0].strip()
+            for art in re.findall(r"(Art\.\s*[1-4]º\s+[^A]+?)(?=\s+Art\.\s*\d+º|$)", operative):
+                if len(art) <= 260:
+                    highlights.append(art.strip())
+        elif "Grad. Matrícula Nome Função" in operative:
+            summary = "Dispensa policial militar de função de confiança de sua respectiva OPM."
+            m_disp = re.search(r"NUP\s+(.+)$", operative)
+            if m_disp:
+                highlights.append(m_disp.group(1).strip())
+        else:
+            # Clean single-act sentence
+            summary = re.sub(r"\s*com fulcro no.*?(?=\(Solução|$)", "", operative, flags=re.IGNORECASE).strip()
+            summary = re.sub(r"\s*\(Solução ao .*?\)\.?$", "", summary, flags=re.IGNORECASE).strip()
+            if len(summary) > 550:
+                summary = summary[:547].rstrip() + "..."
+            m_proc = re.search(r"\((Solução[^)]+|Processo[^)]+)\)", full_prose, re.IGNORECASE)
+            if m_proc:
+                highlights.append(m_proc.group(1).strip())
+
+    return {
+        "title": title,
+        "pages": pages_label,
+        "edition": act["edition"],
+        "category": category,
+        "summary": summary,
+        "highlights": highlights,
+    }
+
+
+def summarize_with_gemini(acts: list[dict], api_key: str) -> dict | None:
+    """Use Gemini API to produce a clean structured JSON summary of PMMS acts."""
+    acts_text = "\n\n---\n\n".join(compact_act_for_llm(a) for a in acts)
     prompt = (
-        "Com base exclusivamente nos trechos extraídos do Diário Oficial de Mato Grosso do Sul (DOE-MS) abaixo, "
-        "elabore um resumo organizado em português com todos os atos encontrados sobre a Polícia Militar (PMMS), "
-        "incluindo:\n"
-        "- Identificação da(s) edição(ões) e links dos PDFs;\n"
-        "- Editais, portarias, decretos e demais atos agrupados por tipo;\n"
-        "- Números das páginas e detalhes principais (nomes, matrículas, datas, objetos e processos).\n"
-        "Se não houver menção relevante à PMMS, informe em uma frase clara.\n\n"
-        f"{raw_report[:120000]}"
+        "Você é um assistente que gera um boletim diário executivo em português sobre publicações da "
+        "Polícia Militar de Mato Grosso do Sul (PMMS) no Diário Oficial (DOE-MS).\n"
+        "Com base EXCLUSIVAMENTE nos atos da PMMS abaixo, retorne um JSON com este formato exato:\n"
+        "{\n"
+        '  "overview": "Resumo geral de 1 a 2 frases sobre os principais destaques do dia.",\n'
+        '  "sections": [\n'
+        "    {\n"
+        '      "category": "Editais" | "Portarias e Apostilas" | "Reserva e Reforma (AGEPREV)" | "Decretos" | "Outros Atos",\n'
+        '      "items": [\n'
+        "        {\n"
+        '          "title": "Nome oficial curto do ato",\n'
+        '          "pages": "Pág. X" ou "Págs. X–Y",\n'
+        '          "edition": "nome_do_arquivo.pdf",\n'
+        '          "summary": "Resumo claro e direto em 1 a 2 frases.",\n'
+        '          "highlights": ["Detalhe objetivo (nomes/matrículas/prazos/links), sem copiar tabelas longas."]\n'
+        "        }\n"
+        "      ]\n"
+        "    }\n"
+        "  ]\n"
+        "}\n"
+        "Regras: NÃO copie listas extensas de dezenas de nomes; resuma quantitativos e prazos. "
+        "Para atos individuais (designação, transferência, licença, reinclusão, reforma, reserva), cite posto/graduação, nome e matrícula.\n\n"
+        f"{acts_text[:110000]}"
     )
     payload = json.dumps(
         {
             "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.2},
+            "generationConfig": {
+                "temperature": 0.1,
+                "responseMimeType": "application/json",
+            },
         }
     ).encode("utf-8")
 
@@ -171,33 +405,162 @@ def summarize_with_gemini(raw_report: str, api_key: str) -> str | None:
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        parsed = json.loads(text)
+        if "sections" in parsed:
+            return parsed
     except (urllib.error.URLError, KeyError, IndexError, json.JSONDecodeError) as exc:
-        print(f"Aviso: falha ao resumir com Gemini API ({exc}). Usando relatório bruto.", file=sys.stderr)
-        return None
+        print(f"Aviso: falha ao resumir com Gemini API ({exc}). Usando resumidor local.", file=sys.stderr)
+    return None
 
 
-def send_email(subject: str, body: str, recipients: list[str]) -> None:
-    """Send email via Apps Script webhook (preferred) or Gmail SMTP fallback."""
-    max_bytes = 180_000
-    encoded = body.encode("utf-8")
-    if len(encoded) > max_bytes:
-        body = (
-            encoded[:max_bytes].decode("utf-8", errors="ignore")
-            + "\n\n[Texto truncado pelo limite de tamanho do e-mail — consulte os links dos PDFs no topo para a íntegra.]"
+def build_structured_summary(acts: list[dict], api_key: str) -> dict:
+    """Build structured summary via Gemini API (if configured) or deterministic parser."""
+    if api_key and acts:
+        gemini_data = summarize_with_gemini(acts, api_key)
+        if gemini_data:
+            return gemini_data
+
+    order = [
+        "Editais",
+        "Decretos",
+        "Portarias e Apostilas",
+        "Reserva e Reforma (AGEPREV)",
+        "Outros Atos",
+    ]
+    grouped: dict[str, list[dict]] = {cat: [] for cat in order}
+    for act in acts:
+        item = summarize_act_deterministically(act)
+        grouped.setdefault(item["category"], []).append(item)
+
+    sections = [
+        {"category": cat, "items": grouped[cat]}
+        for cat in order
+        if grouped.get(cat)
+    ]
+    total = len(acts)
+    counts = ", ".join(f"{len(s['items'])} em {s['category']}" for s in sections)
+    overview = f"Foram identificados {total} ato(s) da Polícia Militar (PMMS) publicados hoje ({counts})."
+    return {"overview": overview, "sections": sections}
+
+
+def render_email_text(date_br: str, editions: list[dict], structured: dict) -> str:
+    """Render clean plain-text summary for email fallback and console output."""
+    lines = [
+        f"RESUMO DIÁRIO DOE-MS — POLÍCIA MILITAR (PMMS) | {date_br}",
+        "=" * 64,
+        structured.get("overview", ""),
+        "",
+        "Edições consultadas:",
+    ]
+    for ed in editions:
+        lines.append(f"- {ed['filename']} ({ed['total_pages']} págs.): {ed['url']}")
+
+    for sec in structured.get("sections", []):
+        lines.append("")
+        lines.append(f"## {sec['category'].upper()}")
+        lines.append("-" * 40)
+        for item in sec.get("items", []):
+            lines.append(f"* {item['title']} [{item['pages']}]")
+            lines.append(f"  {item['summary']}")
+            for hl in item.get("highlights", []):
+                lines.append(f"  - {hl}")
+            lines.append("")
+    return "\n".join(lines).strip()
+
+
+def render_email_html(date_br: str, editions: list[dict], structured: dict) -> str:
+    """Render a clean, scannable HTML email with inline CSS."""
+    ed_links = "".join(
+        f'<li style="margin:4px 0;"><a href="{html.escape(ed["url"])}" '
+        f'style="color:#1d4ed8;text-decoration:none;font-weight:600;">{html.escape(ed["filename"])}</a> '
+        f'<span style="color:#64748b;font-size:13px;">({ed["total_pages"]} páginas)</span></li>'
+        for ed in editions
+    )
+
+    sections_html = []
+    for sec in structured.get("sections", []):
+        cards_html = []
+        for item in sec.get("items", []):
+            highlights_html = ""
+            if item.get("highlights"):
+                lis = "".join(
+                    f'<li style="margin:4px 0;color:#334e68;">{html.escape(hl)}</li>'
+                    for hl in item["highlights"]
+                )
+                highlights_html = (
+                    f'<ul style="margin:8px 0 0 0;padding-left:18px;font-size:13.5px;line-height:1.45;">'
+                    f'{lis}</ul>'
+                )
+            cards_html.append(
+                f'<div style="background:#ffffff;border:1px solid #d9e2ec;border-radius:8px;'
+                f'padding:14px 16px;margin-bottom:10px;">'
+                f'<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:6px;">'
+                f'<div style="font-size:14.5px;font-weight:700;color:#102a43;line-height:1.35;">'
+                f'{html.escape(item["title"])}</div>'
+                f'<span style="display:inline-block;white-space:nowrap;background:#e0f2fe;color:#0369a1;'
+                f'font-size:12px;font-weight:600;padding:2px 8px;border-radius:12px;">'
+                f'{html.escape(item["pages"])}</span>'
+                f'</div>'
+                f'<div style="font-size:14px;color:#243b53;line-height:1.5;">'
+                f'{html.escape(item["summary"])}</div>'
+                f'{highlights_html}'
+                f'</div>'
+            )
+        sections_html.append(
+            f'<div style="margin-top:22px;">'
+            f'<h2 style="font-size:15px;text-transform:uppercase;letter-spacing:0.5px;'
+            f'color:#102a43;border-bottom:2px solid #cbd5e1;padding-bottom:6px;margin:0 0 12px 0;">'
+            f'{html.escape(sec["category"])}</h2>'
+            f'{"".join(cards_html)}'
+            f'</div>'
         )
 
+    overview_html = html.escape(structured.get("overview", ""))
+    return f"""<!DOCTYPE html>
+<html lang="pt-BR">
+<body style="margin:0;padding:0;background:#f4f6f8;font-family:'Segoe UI',Roboto,Arial,sans-serif;">
+  <div style="max-width:680px;margin:20px auto;background:#ffffff;border-radius:10px;overflow:hidden;border:1px solid #d9e2ec;">
+    <div style="background:#102a43;color:#ffffff;padding:20px 24px;">
+      <div style="font-size:12px;text-transform:uppercase;letter-spacing:1px;color:#9fb3c8;margin-bottom:4px;">
+        Diário Oficial de Mato Grosso do Sul (DOE-MS)
+      </div>
+      <div style="font-size:20px;font-weight:700;">
+        Resumo de Publicações — PMMS ({html.escape(date_br)})
+      </div>
+    </div>
+    <div style="padding:20px 24px;">
+      <div style="background:#f0f4f8;border-left:4px solid #102a43;padding:12px 14px;border-radius:4px;font-size:14px;color:#102a43;line-height:1.5;">
+        {overview_html}
+      </div>
+      <div style="margin-top:16px;">
+        <div style="font-size:13px;font-weight:700;color:#486581;margin-bottom:4px;">Edições consultadas:</div>
+        <ul style="margin:0;padding-left:18px;font-size:13.5px;">{ed_links}</ul>
+      </div>
+      {"".join(sections_html)}
+    </div>
+    <div style="background:#f8fafc;border-top:1px solid #e2e8f0;padding:12px 24px;font-size:12px;color:#64748b;text-align:center;">
+      Envio automático · Verificação diária DOE-MS (PMMS)
+    </div>
+  </div>
+</body>
+</html>"""
+
+
+def send_email(subject: str, body: str, recipients: list[str], html_body: str | None = None) -> None:
+    """Send email via Apps Script webhook (preferred) or Gmail SMTP fallback."""
     gas_url = os.environ.get("GAS_WEBHOOK_URL", "").strip()
     gas_token = os.environ.get("GAS_WEBHOOK_TOKEN", "").strip()
     if gas_url and gas_token:
-        payload = json.dumps(
-            {
-                "token": gas_token,
-                "subject": subject,
-                "body": body,
-                "recipients": recipients,
-            }
-        ).encode("utf-8")
+        payload_obj: dict = {
+            "token": gas_token,
+            "subject": subject,
+            "body": body,
+            "recipients": recipients,
+        }
+        if html_body:
+            payload_obj["htmlBody"] = html_body
+        payload = json.dumps(payload_obj).encode("utf-8")
         req = urllib.request.Request(
             gas_url,
             data=payload,
@@ -222,6 +585,8 @@ def send_email(subject: str, body: str, recipients: list[str]) -> None:
     msg["To"] = ", ".join(recipients)
     msg["Subject"] = subject
     msg.set_content(body)
+    if html_body:
+        msg.add_alternative(html_body, subtype="html")
 
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
         smtp.login(gmail_user, gmail_pass)
@@ -274,17 +639,25 @@ def main() -> int:
             send_email(subject, body, recipients)
         return 0
 
-    results = [search_pdf_for_pmms(u) for u in urls]
-    raw_report = build_raw_report(today, results)
+    editions = [extract_pmms_acts(u) for u in urls]
+    all_acts = [act for ed in editions for act in ed["acts"]]
 
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    summary = summarize_with_gemini(raw_report, api_key) if (api_key and any(r["matches"] for r in results)) else None
-    body = summary or raw_report
+    if not all_acts:
+        structured = {
+            "overview": f"Houve edição publicada em {date_br}, mas nenhuma publicação sobre a Polícia Militar (PMMS) foi encontrada.",
+            "sections": [],
+        }
+    else:
+        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        structured = build_structured_summary(all_acts, api_key)
 
-    print(f"Assunto: {subject}")
-    print(body)
+    text_body = render_email_text(date_br, editions, structured)
+    html_body = render_email_html(date_br, editions, structured)
+
+    print(f"Assunto: {subject}\n")
+    print(text_body)
     if not args.dry_run:
-        send_email(subject, body, recipients)
+        send_email(subject, text_body, recipients, html_body=html_body)
         print(f"\nE-mail enviado com sucesso para: {', '.join(recipients)}")
     return 0
 

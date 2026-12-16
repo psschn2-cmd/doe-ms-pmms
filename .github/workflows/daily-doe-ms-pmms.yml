@@ -1,0 +1,29 @@
+name: Verificação Diária DOE-MS (PMMS)
+
+on:
+  schedule:
+    # 12:00 UTC = 08:00 AM em America/Campo_Grande (UTC-4), de segunda a sexta-feira
+    - cron: '0 12 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  check-doe-ms:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar dependências
+        run: pip install -r requirements.txt
+
+      - name: Verificar DOE-MS e enviar resumo por e-mail
+        env:
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python check_doe_ms.py

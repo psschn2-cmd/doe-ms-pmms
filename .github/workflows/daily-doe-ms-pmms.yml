@@ -23,6 +23,8 @@ jobs:
 
       - name: Verificar DOE-MS e enviar resumo por e-mail
         env:
+          GAS_WEBHOOK_URL: ${{ secrets.GAS_WEBHOOK_URL }}
+          GAS_WEBHOOK_TOKEN: ${{ secrets.GAS_WEBHOOK_TOKEN }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

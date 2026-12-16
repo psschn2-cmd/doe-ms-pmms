@@ -178,11 +178,44 @@ def summarize_with_gemini(raw_report: str, api_key: str) -> str | None:
 
 
 def send_email(subject: str, body: str, recipients: list[str]) -> None:
-    """Send email via Gmail SMTP using GMAIL_USER and GMAIL_APP_PASSWORD env vars."""
+    """Send email via Apps Script webhook (preferred) or Gmail SMTP fallback."""
+    max_bytes = 180_000
+    encoded = body.encode("utf-8")
+    if len(encoded) > max_bytes:
+        body = (
+            encoded[:max_bytes].decode("utf-8", errors="ignore")
+            + "\n\n[Texto truncado pelo limite de tamanho do e-mail — consulte os links dos PDFs no topo para a íntegra.]"
+        )
+
+    gas_url = os.environ.get("GAS_WEBHOOK_URL", "").strip()
+    gas_token = os.environ.get("GAS_WEBHOOK_TOKEN", "").strip()
+    if gas_url and gas_token:
+        payload = json.dumps(
+            {
+                "token": gas_token,
+                "subject": subject,
+                "body": body,
+                "recipients": recipients,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            gas_url,
+            data=payload,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if not data.get("ok"):
+            raise RuntimeError(f"Falha no webhook Apps Script: {data}")
+        return
+
     gmail_user = os.environ.get("GMAIL_USER", "").strip()
     gmail_pass = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
     if not gmail_user or not gmail_pass:
-        raise RuntimeError("Variáveis GMAIL_USER e GMAIL_APP_PASSWORD são obrigatórias para envio de e-mail.")
+        raise RuntimeError(
+            "Configure GAS_WEBHOOK_URL/GAS_WEBHOOK_TOKEN ou GMAIL_USER/GMAIL_APP_PASSWORD para envio de e-mail."
+        )
 
     msg = EmailMessage()
     msg["From"] = gmail_user

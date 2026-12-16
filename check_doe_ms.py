@@ -89,7 +89,7 @@ def fetch_today_pdf_urls(today: datetime.date) -> list[str]:
         html = resp.read().decode("utf-8", "ignore")
 
     date_path = today.strftime("%Y/%m/%d")
-    pattern = rf'https://assets\.imprensaoficial\.ms\.gov\.br/public/prd/Diario%20Oficial/{re.escape(date_path)}/[^"'<>\\\s]+\.pdf'
+    pattern = rf'''https://assets\.imprensaoficial\.ms\.gov\.br/public/prd/Diario%20Oficial/{re.escape(date_path)}/[^"'<>\\\s]+\.pdf'''
     return sorted(set(re.findall(pattern, html)))
 
 

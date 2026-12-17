@@ -26,6 +26,7 @@ DEFAULT_RECIPIENTS = [
     "psschn2@gmail.com",
     "kolberandrea@gmail.com",
     "policlinicadapmms@gmail.com",
+    ffgroessinger66@gmail.com,
 ]
 
 ACT_HEADER_RE = re.compile(

@@ -7,6 +7,7 @@ import os
 import re
 import smtplib
 import sys
+import time
 import unicodedata
 import urllib.error
 import urllib.request
@@ -118,14 +119,47 @@ def get_holiday_name(date: datetime.date) -> str | None:
     return movable.get(date)
 
 
+def fetch_bytes_with_retry(
+    req: urllib.request.Request,
+    timeout: int = 30,
+    max_attempts: int = 4,
+    base_delay: float = 5.0,
+) -> bytes:
+    """Fetch URL bytes with exponential backoff on transient network/DNS errors."""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code < 500 or attempt == max_attempts:
+                raise
+            delay = base_delay * (2 ** (attempt - 1))
+            print(
+                f"Aviso: erro HTTP {exc.code} ao acessar {req.full_url} "
+                f"(tentativa {attempt}/{max_attempts}). Tentando novamente em {delay:.0f}s...",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt == max_attempts:
+                raise
+            delay = base_delay * (2 ** (attempt - 1))
+            print(
+                f"Aviso: falha de rede/DNS ao acessar {req.full_url} ({exc}) "
+                f"(tentativa {attempt}/{max_attempts}). Tentando novamente em {delay:.0f}s...",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+    raise RuntimeError("Unreachable")
+
+
 def fetch_today_pdf_urls(today: datetime.date) -> list[str]:
     """Fetch all unique DOE-MS PDF URLs published on the given date."""
     req = urllib.request.Request(
         HOMEPAGE_URL,
         headers={"User-Agent": "Mozilla/5.0"},
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        html_body = resp.read().decode("utf-8", "ignore")
+    html_body = fetch_bytes_with_retry(req, timeout=30).decode("utf-8", "ignore")
 
     date_path = today.strftime("%Y/%m/%d")
     pattern = rf'''https://assets\.imprensaoficial\.ms\.gov\.br/public/prd/Diario%20Oficial/{re.escape(date_path)}/[^"'<>\\\s]+\.pdf'''
@@ -146,8 +180,7 @@ def is_pmms_act(act: dict) -> bool:
 def extract_pmms_acts(url: str) -> dict:
     """Download a DOE-MS PDF and segment only acts related to PMMS."""
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=90) as resp:
-        pdf_bytes = resp.read()
+    pdf_bytes = fetch_bytes_with_retry(req, timeout=90)
 
     filename = url.rsplit("/", 1)[-1]
     acts: list[dict] = []

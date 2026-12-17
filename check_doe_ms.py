@@ -24,7 +24,6 @@ except ZoneInfoNotFoundError:
 
 DEFAULT_RECIPIENTS = [
     "psschn2@gmail.com",
-    "ffgroecinger66@gmail.com",
     "kolberandrea@gmail.com",
     "policlinicadapmms@gmail.com",
 ]

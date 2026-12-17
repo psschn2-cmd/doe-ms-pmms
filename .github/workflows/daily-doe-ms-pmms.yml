@@ -2,8 +2,8 @@ name: Verificação Diária DOE-MS (PMMS)
 
 on:
   schedule:
-    # 12:00 UTC = 08:00 AM em America/Campo_Grande (UTC-4), de segunda a sexta-feira
-    - cron: '0 12 * * 1-5'
+    # 12:30 UTC = 08:30 AM em America/Campo_Grande (UTC-4), de segunda a sexta-feira
+    - cron: '30 12 * * 1-5'
   workflow_dispatch:
 
 jobs:
